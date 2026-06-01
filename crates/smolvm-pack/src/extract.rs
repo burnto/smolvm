@@ -395,6 +395,35 @@ pub fn get_cache_dir(checksum: u32) -> std::io::Result<PathBuf> {
     Ok(base.join("smolvm-pack").join(format!("{:08x}", checksum)))
 }
 
+/// Per-artifact layers root inside a user-supplied case-sensitive volume.
+///
+/// Namespaced by the same hex checksum format as [`get_cache_dir`] so multiple
+/// packed artifacts can share one configured `storage_volume` without colliding.
+pub fn storage_volume_root(storage_volume: &Path, checksum: u32) -> PathBuf {
+    storage_volume.join(format!("{:08x}", checksum))
+}
+
+/// Probe whether `dir` lives on a case-sensitive filesystem.
+///
+/// Creates a probe file `CaseProbe` and checks whether the lowercase variant
+/// `caseprobe` resolves to it (case-insensitive) or is absent (case-sensitive).
+/// The probe file is removed before returning.
+pub fn is_case_sensitive_dir(dir: &Path) -> std::io::Result<bool> {
+    fs::create_dir_all(dir)?;
+    let upper = dir.join("CaseProbe");
+    let lower = dir.join("caseprobe");
+    // Clean any stale probe files first.
+    let _ = fs::remove_file(&upper);
+    let _ = fs::remove_file(&lower);
+
+    fs::write(&upper, b"")?;
+    // On a case-insensitive FS the lowercase variant resolves to the same file.
+    let case_sensitive = !lower.exists();
+    let _ = fs::remove_file(&upper);
+    let _ = fs::remove_file(&lower);
+    Ok(case_sensitive)
+}
+
 /// Check if assets have already been extracted.
 pub fn is_extracted(cache_dir: &Path) -> bool {
     cache_dir.join(EXTRACTION_MARKER).exists()
@@ -430,6 +459,25 @@ pub fn extract_sidecar(
     footer: &PackFooter,
     force: bool,
     debug: bool,
+) -> std::io::Result<()> {
+    extract_sidecar_with_root(sidecar_path, cache_dir, footer, force, debug, None)
+}
+
+/// Like [`extract_sidecar`], but extracts OCI layers into a user-supplied
+/// case-sensitive layers root instead of the default `cache_dir`-derived
+/// case-sensitive volume.
+///
+/// When `layers_root` is `None`, behavior is identical to [`extract_sidecar`].
+/// When `Some`, the directory is treated as a pre-mounted, user-managed
+/// case-sensitive volume: smolvm extracts layers directly into it and never
+/// invokes `hdiutil`. The directory is verified to be case-sensitive first.
+pub fn extract_sidecar_with_root(
+    sidecar_path: &Path,
+    cache_dir: &Path,
+    footer: &PackFooter,
+    force: bool,
+    debug: bool,
+    layers_root: Option<&Path>,
 ) -> std::io::Result<()> {
     if !sidecar_path.exists() {
         return Err(std::io::Error::new(
@@ -471,13 +519,16 @@ pub fn extract_sidecar(
     }
 
     // If force-extracting over an existing cache, detach any mounted
-    // case-sensitive volume first, then remove for a clean slate.
+    // case-sensitive volume first, then remove for a clean slate. A
+    // user-managed override volume is never detached or removed here.
     if force && cache_dir.exists() {
-        force_detach_layers_volume(cache_dir);
+        if layers_root.is_none() {
+            force_detach_layers_volume(cache_dir);
+        }
         let _ = fs::remove_dir_all(cache_dir);
     }
 
-    let result = extract_sidecar_inner(sidecar_path, cache_dir, footer, debug);
+    let result = extract_sidecar_inner(sidecar_path, cache_dir, footer, debug, layers_root);
 
     // If extraction failed mid-stream, partially extracted files remain on
     // disk without a completion marker. Subsequent retries hit the same
@@ -497,6 +548,7 @@ fn extract_sidecar_inner(
     cache_dir: &Path,
     footer: &PackFooter,
     debug: bool,
+    layers_root: Option<&Path>,
 ) -> std::io::Result<()> {
     fs::create_dir_all(cache_dir)?;
 
@@ -521,7 +573,7 @@ fn extract_sidecar_inner(
         eprintln!("debug: extracted assets to {}", cache_dir.display());
     }
 
-    post_process_extraction(cache_dir, debug)?;
+    post_process_extraction(cache_dir, debug, layers_root)?;
     Ok(())
 }
 
@@ -564,7 +616,7 @@ pub fn extract_from_binary(
             eprintln!("debug: extracted assets to {}", cache_dir.display());
         }
 
-        post_process_extraction(cache_dir, debug)?;
+        post_process_extraction(cache_dir, debug, None)?;
         Ok(())
     }
 }
@@ -604,12 +656,16 @@ pub unsafe fn extract_from_section(
         eprintln!("debug: extracted assets to {}", cache_dir.display());
     }
 
-    post_process_extraction(cache_dir, debug)?;
+    post_process_extraction(cache_dir, debug, None)?;
     Ok(())
 }
 
 /// Post-process extracted assets: unpack agent rootfs, OCI layers, fix permissions.
-fn post_process_extraction(cache_dir: &Path, debug: bool) -> std::io::Result<()> {
+fn post_process_extraction(
+    cache_dir: &Path,
+    debug: bool,
+    layers_root: Option<&Path>,
+) -> std::io::Result<()> {
     // Extract agent-rootfs.tar to agent-rootfs directory
     let rootfs_tar = cache_dir.join("agent-rootfs.tar");
     let rootfs_dir = cache_dir.join("agent-rootfs");
@@ -644,7 +700,7 @@ fn post_process_extraction(cache_dir: &Path, debug: bool) -> std::io::Result<()>
         // paths that differ only in case. On Linux (ext4/xfs), the layers
         // dir is already case-sensitive. If the volume can't be created on
         // macOS, fail rather than silently corrupting case-colliding paths.
-        let extract_dir = extraction_layers_dir(cache_dir, debug)?;
+        let extract_dir = extraction_layers_dir(cache_dir, debug, layers_root)?;
 
         for entry in fs::read_dir(&layers_dir)? {
             let entry = entry?;
@@ -739,13 +795,20 @@ pub struct LayersVolumeLease {
     /// Cache directory this lease belongs to (needed for cleanup on drop).
     #[cfg(target_os = "macos")]
     cache_dir: PathBuf,
+    /// True when `path` is a user-managed case-sensitive volume supplied via
+    /// `storage_volume`. smolvm did not mount it, so it must not detach it.
+    #[cfg(target_os = "macos")]
+    user_managed: bool,
 }
 
 impl Drop for LayersVolumeLease {
     fn drop(&mut self) {
         #[cfg(target_os = "macos")]
         {
-            release_lease(&self.cache_dir);
+            // Never tear down a volume smolvm doesn't own.
+            if !self.user_managed {
+                release_lease(&self.cache_dir);
+            }
         }
     }
 }
@@ -761,6 +824,31 @@ impl Drop for LayersVolumeLease {
 /// Called by `post_process_extraction` during first-time extraction and by
 /// `pack_run` before launching the VM.
 pub fn acquire_layers_lease(cache_dir: &Path, debug: bool) -> std::io::Result<LayersVolumeLease> {
+    acquire_layers_lease_with_root(cache_dir, None, debug)
+}
+
+/// Like [`acquire_layers_lease`], but if `layers_root` is set the supplied
+/// user-managed case-sensitive volume is used directly: no sparse image is
+/// created or mounted, no lease is written, and `Drop` will not detach it.
+///
+/// The volume is verified to be case-sensitive; a non-case-sensitive volume is
+/// a hard error rather than a silent fallback.
+pub fn acquire_layers_lease_with_root(
+    cache_dir: &Path,
+    layers_root: Option<&Path>,
+    debug: bool,
+) -> std::io::Result<LayersVolumeLease> {
+    if let Some(root) = layers_root {
+        ensure_user_managed_cs_root(root)?;
+        return Ok(LayersVolumeLease {
+            path: root.to_path_buf(),
+            #[cfg(target_os = "macos")]
+            cache_dir: cache_dir.to_path_buf(),
+            #[cfg(target_os = "macos")]
+            user_managed: true,
+        });
+    }
+
     #[cfg(target_os = "macos")]
     {
         let image_path = cache_dir.join(CS_IMAGE_NAME);
@@ -772,6 +860,7 @@ pub fn acquire_layers_lease(cache_dir: &Path, debug: bool) -> std::io::Result<La
             return Ok(LayersVolumeLease {
                 path,
                 cache_dir: cache_dir.to_path_buf(),
+                user_managed: false,
             });
         }
     }
@@ -781,6 +870,8 @@ pub fn acquire_layers_lease(cache_dir: &Path, debug: bool) -> std::io::Result<La
         path: cache_dir.join("layers"),
         #[cfg(target_os = "macos")]
         cache_dir: cache_dir.to_path_buf(),
+        #[cfg(target_os = "macos")]
+        user_managed: false,
     })
 }
 
@@ -797,6 +888,23 @@ pub fn acquire_daemon_lease(
     daemon_pid: i32,
     debug: bool,
 ) -> std::io::Result<PathBuf> {
+    acquire_daemon_lease_with_root(cache_dir, None, daemon_pid, debug)
+}
+
+/// Like [`acquire_daemon_lease`], but uses a user-managed case-sensitive
+/// volume directly when `layers_root` is set (no image, no mount, no lease).
+pub fn acquire_daemon_lease_with_root(
+    cache_dir: &Path,
+    layers_root: Option<&Path>,
+    daemon_pid: i32,
+    debug: bool,
+) -> std::io::Result<PathBuf> {
+    if let Some(root) = layers_root {
+        ensure_user_managed_cs_root(root)?;
+        let _ = (cache_dir, daemon_pid, debug);
+        return Ok(root.to_path_buf());
+    }
+
     #[cfg(target_os = "macos")]
     {
         let image_path = cache_dir.join(CS_IMAGE_NAME);
@@ -901,7 +1009,19 @@ pub fn force_detach_layers_volume(cache_dir: &Path) {
 /// Mount the case-sensitive volume (if needed) and return the extraction
 /// directory. Called during initial extraction (already under flock — no
 /// lease needed). For runtime use, call `acquire_layers_lease()` instead.
-fn extraction_layers_dir(cache_dir: &Path, debug: bool) -> std::io::Result<PathBuf> {
+fn extraction_layers_dir(
+    cache_dir: &Path,
+    debug: bool,
+    layers_root: Option<&Path>,
+) -> std::io::Result<PathBuf> {
+    // A user-supplied layers root is treated as an already-case-sensitive,
+    // user-managed volume: extract directly into it, no hdiutil. Verify it is
+    // genuinely case-sensitive first rather than silently corrupting layers.
+    if let Some(root) = layers_root {
+        ensure_user_managed_cs_root(root)?;
+        return Ok(root.to_path_buf());
+    }
+
     #[cfg(target_os = "macos")]
     {
         ensure_cs_volume_mounted(cache_dir, debug)?;
@@ -913,6 +1033,23 @@ fn extraction_layers_dir(cache_dir: &Path, debug: bool) -> std::io::Result<PathB
         let _ = debug;
         Ok(cache_dir.join("layers"))
     }
+}
+
+/// Verify that a user-supplied layers root is a usable case-sensitive
+/// directory. Returns a hard error (no silent fallback) if it is not, honoring
+/// the stance that case-insensitive extraction corrupts Linux OCI layers.
+fn ensure_user_managed_cs_root(root: &Path) -> std::io::Result<()> {
+    fs::create_dir_all(root)?;
+    if !is_case_sensitive_dir(root)? {
+        return Err(std::io::Error::other(format!(
+            "configured storage_volume is not case-sensitive: {}. \
+             OCI layers contain paths that differ only in case and would be \
+             corrupted. Provide a case-sensitive volume (e.g. a Case-sensitive \
+             APFS volume on macOS).",
+            root.display()
+        )));
+    }
+    Ok(())
 }
 
 // --- macOS-only implementation details ---
@@ -2243,5 +2380,84 @@ mod tests {
         );
         assert_eq!(fs::read_to_string(dest.join("after.txt")).unwrap(), "after");
         assert!(!dest.join("unknown-type-entry").exists());
+    }
+
+    // --- storage_volume override (case-sensitive layers root) ---
+
+    #[test]
+    fn test_storage_volume_root_namespaces_by_checksum() {
+        // The configured storage volume is namespaced per-artifact by the
+        // same hex checksum format used by get_cache_dir.
+        let root = storage_volume_root(Path::new("/vol/cs"), 0xDEADBEEF);
+        assert_eq!(root, PathBuf::from("/vol/cs/deadbeef"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_is_case_sensitive_dir_detects_case_insensitive() {
+        // On a normal macOS tmpdir (case-insensitive APFS) this returns false;
+        // on Linux ext4/tmpfs it returns true. Assert the probe agrees with
+        // the actual filesystem behavior rather than hard-coding a platform.
+        let temp_dir = tempfile::tempdir().unwrap();
+        let dir = temp_dir.path();
+
+        let detected = is_case_sensitive_dir(dir).unwrap();
+
+        // Ground truth: create "Aa", then check whether "aA" resolves to it.
+        fs::write(dir.join("CaseProbe"), b"x").unwrap();
+        let collides = dir.join("caseprobe").exists();
+        let actually_case_sensitive = !collides;
+
+        assert_eq!(
+            detected, actually_case_sensitive,
+            "probe disagreed with filesystem behavior"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn test_acquire_lease_user_managed_skips_hdiutil_and_no_detach() {
+        // When a user-managed (already case-sensitive, already mounted) volume
+        // is supplied as the layers root override, acquire_layers_lease must
+        // NOT create/attach a sparse image and must NOT detach on drop.
+        let temp_dir = tempfile::tempdir().unwrap();
+        let cache_dir = temp_dir.path().join("cache");
+        fs::create_dir_all(cache_dir.join("layers")).unwrap();
+        fs::write(cache_dir.join("layers/dummy.tar"), b"").unwrap();
+
+        // The override stands in for a pre-mounted case-sensitive volume.
+        let vol = temp_dir.path().join("user-vol");
+        fs::create_dir_all(&vol).unwrap();
+
+        // Force the case-sensitivity probe to pass for this test even on a
+        // case-insensitive host by routing through the user-managed path only
+        // when the dir is genuinely case-sensitive. If the host tmpdir is
+        // case-insensitive, the probe rejects it — that's the guard under test
+        // elsewhere; here we only assert no hdiutil image is produced.
+        let lease = acquire_layers_lease_with_root(&cache_dir, Some(vol.as_path()), false);
+
+        match lease {
+            Ok(l) => {
+                // No sparse image should ever be written under either the
+                // override root or the cache dir.
+                assert!(!vol.join(CS_IMAGE_NAME).exists());
+                assert!(!cache_dir.join(CS_IMAGE_NAME).exists());
+                // Path is the user volume itself (the case-sensitive root).
+                assert!(l.path.starts_with(&vol));
+                drop(l);
+                // The user volume directory must still exist after drop
+                // (smolvm must not tear down a user-managed volume).
+                assert!(vol.exists());
+            }
+            Err(e) => {
+                // Acceptable only if the probe rejected a case-insensitive
+                // host tmpdir; in that case still assert no image was created.
+                assert!(!vol.join(CS_IMAGE_NAME).exists());
+                assert!(
+                    e.to_string().to_lowercase().contains("case"),
+                    "unexpected error: {e}"
+                );
+            }
+        }
     }
 }

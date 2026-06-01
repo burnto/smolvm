@@ -1497,9 +1497,17 @@ impl CreateCmd {
             .map_err(|e| smolvm::Error::agent("read sidecar footer", e.to_string()))?;
         let cache_dir = smolvm_pack::extract::get_cache_dir(footer.checksum)
             .map_err(|e| smolvm::Error::agent("get cache dir", e.to_string()))?;
+        let layers_root = vm_common::storage_volume_override(footer.checksum);
         println!("Extracting .smolmachine assets...");
-        smolvm_pack::extract::extract_sidecar(sidecar_path, &cache_dir, &footer, false, false)
-            .map_err(|e| smolvm::Error::agent("extract sidecar", e.to_string()))?;
+        smolvm_pack::extract::extract_sidecar_with_root(
+            sidecar_path,
+            &cache_dir,
+            &footer,
+            false,
+            false,
+            layers_root.as_deref(),
+        )
+        .map_err(|e| smolvm::Error::agent("extract sidecar", e.to_string()))?;
 
         // Resolve the canonical path for storage in VmRecord.
         let canonical_path = sidecar_path

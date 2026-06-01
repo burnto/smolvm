@@ -39,6 +39,34 @@ pub fn resolve_vm_name(name: Option<String>) -> smolvm::Result<Option<String>> {
     }
 }
 
+/// Resolve the per-artifact case-sensitive layers root from the configured
+/// `storage_volume`, if one is set.
+///
+/// When the user has configured a `storage_volume` (a pre-mounted,
+/// case-sensitive volume), packed OCI layers are extracted into and served from
+/// `<storage_volume>/<checksum>` instead of an `hdiutil`-managed sparse image.
+/// Returns `None` when unset/empty (and always on non-macOS), preserving the
+/// default extraction behavior.
+pub fn storage_volume_override(checksum: u32) -> Option<std::path::PathBuf> {
+    #[cfg(target_os = "macos")]
+    {
+        let config = SmolvmConfig::load().ok()?;
+        if config.storage_volume.is_empty() {
+            return None;
+        }
+        Some(smolvm_pack::extract::storage_volume_root(
+            std::path::Path::new(&config.storage_volume),
+            checksum,
+        ))
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = checksum;
+        None
+    }
+}
+
 /// Get the agent manager for an optional name (default if `None`).
 ///
 /// When no name is given, uses `AgentManager::new_default()` which is
@@ -672,10 +700,22 @@ pub fn start_vm_named(
             .map_err(|e| Error::agent("read sidecar footer", e.to_string()))?;
         let cache_dir = smolvm_pack::extract::get_cache_dir(footer.checksum)
             .map_err(|e| Error::agent("get cache dir", e.to_string()))?;
-        smolvm_pack::extract::extract_sidecar(sidecar, &cache_dir, &footer, false, false)
-            .map_err(|e| Error::agent("extract sidecar", e.to_string()))?;
-        let layers_lease = smolvm_pack::extract::acquire_layers_lease(&cache_dir, false)
-            .map_err(|e| Error::agent("acquire layers lease", e.to_string()))?;
+        let layers_root = storage_volume_override(footer.checksum);
+        smolvm_pack::extract::extract_sidecar_with_root(
+            sidecar,
+            &cache_dir,
+            &footer,
+            false,
+            false,
+            layers_root.as_deref(),
+        )
+        .map_err(|e| Error::agent("extract sidecar", e.to_string()))?;
+        let layers_lease = smolvm_pack::extract::acquire_layers_lease_with_root(
+            &cache_dir,
+            layers_root.as_deref(),
+            false,
+        )
+        .map_err(|e| Error::agent("acquire layers lease", e.to_string()))?;
         features.packed_layers_dir = Some(layers_lease.path.clone());
         // Leak the lease — the volume must stay mounted while the VM runs.
         // Cleanup happens via `pack prune` or on next `machine start`.

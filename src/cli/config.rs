@@ -42,6 +42,15 @@ impl ShowCmd {
         println!("  Default CPUs: {}", config.default_cpus);
         println!("  Default Memory: {} MiB", config.default_mem);
         println!("  Default DNS: {}", config.default_dns);
+        #[cfg(target_os = "macos")]
+        {
+            let storage_volume = if config.storage_volume.is_empty() {
+                "(unset)"
+            } else {
+                config.storage_volume.as_str()
+            };
+            println!("  Storage Volume: {}", storage_volume);
+        }
 
         // Load and display unified settings
         let settings = SmolSettings::load().unwrap_or_default();
